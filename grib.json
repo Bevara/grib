@@ -1,0 +1,43 @@
+{
+    "name": "grib",
+    "version": "1.0.0",
+    "description": "GRIB weather field viewer",
+    "filters": [
+        "gribdec"
+    ],
+    "help": "This filter draws the first weather field of a GRIB file, edition 1 or 2 (.grib2, .grb2, .grib, .grb), through the viridis colour map, north up on a latitude and longitude grid and along the axes of the grid on a projected one. The colours go from the 2nd to the 98th percentile of the values; missing values are grey.",
+    "support": [
+        "image"
+    ],
+    "sources": "https://bevara.ddns.net/sources/grib.accessor",
+    "filter_source": {
+        "gribdec": "dec_grib.c"
+    },
+    "extension": {
+        "grib2": "img",
+        "grb2": "img",
+        "grib": "img",
+        "grb": "img"
+    },
+    "using": [
+        "mm_solver_minimal_1.0.1",
+        "mm_solver_1.0.1",
+        "mm_solver_1.0.2",
+        "mm_solver_1.0.3",
+        "mm_solver_1.0.4",
+        "mm_solver_1.0.5",
+        "mm_solver_1.0.6",
+        "mm_solver_1.0.7",
+        "mm_solver_1.0.8",
+        "mm_solver_1.0.9",
+        "mm_solver_1.0.10",
+        "mm_solver_1.0.11",
+        "mm_solver_1.0.14",
+        "mm_solver_1.0.15"
+    ],
+    "patents": {
+        "status": "royalty-free",
+        "note": "GRIB editions 1 and 2 are open formats of the World Meteorological Organization (Manual on Codes, WMO-No. 306, FM 92); JPEG 2000 Part 1, PNG and CCSDS 121.0-B are open standards, decoded by OpenJPEG, zlib and libaec",
+        "checked": "2026-12-25"
+    }
+}
