@@ -17,7 +17,6 @@
 #include <string.h>
 
 #include <zlib.h>
-#include <openjpeg.h>
 #include <libaec.h>
 
 #include "grib_draw.h"
@@ -60,6 +59,8 @@ typedef struct
 	uint64_t work;              /* values that may still be decoded */
 	int sections;               /* sections that may still be read */
 	char *refused;
+	GribPacked *packed;
+	unsigned int nb_packed;     /* fields in JPEG 2000 met so far */
 } Reader;
 
 /* How the values of a field are stored. */
@@ -331,121 +332,14 @@ static int unpack_complex(Reader *r, const Field *f, const unsigned char *s5, in
 
 /* --- JPEG 2000 ----------------------------------------------------------- */
 
-/* The allocator of OpenJPEG, which these functions replace at link time: the
- * library believes what a codestream says of its tiles, layers and precincts,
- * and a damaged one asks for gigabytes. */
-#define ALLOC_ROOM 64
-static size_t j2k_left;
-
-typedef struct
-{
-	void *block;
-	size_t size;
-} AllocHeader;
-
-static void *limited_alloc(size_t size, int clear)
-{
-	unsigned char *block, *p;
-	AllocHeader h;
-	if (!size || size > j2k_left)
-		return NULL;
-	block = (unsigned char *)(clear ? calloc(1, size + ALLOC_ROOM) : malloc(size + ALLOC_ROOM));
-	if (!block)
-		return NULL;
-	p = block + ALLOC_ROOM - ((uintptr_t)block & 31);
-	h.block = block;
-	h.size = size;
-	memcpy(p - sizeof(h), &h, sizeof(h));
-	j2k_left -= size;
-	return p;
-}
-
-static void limited_free(void *p)
-{
-	AllocHeader h;
-	if (!p)
-		return;
-	memcpy(&h, (unsigned char *)p - sizeof(h), sizeof(h));
-	j2k_left += h.size;
-	free(h.block);
-}
-
-static void *limited_realloc(void *p, size_t size)
-{
-	AllocHeader h;
-	void *q;
-	if (!p)
-		return limited_alloc(size, 0);
-	memcpy(&h, (unsigned char *)p - sizeof(h), sizeof(h));
-	q = limited_alloc(size, 0);
-	if (!q)
-		return NULL;
-	memcpy(q, p, h.size < size ? h.size : size);
-	limited_free(p);
-	return q;
-}
-
-void *opj_malloc(size_t size) { return limited_alloc(size, 0); }
-void *opj_calloc(size_t n, size_t size) { return size && n > SIZE_MAX / size ? NULL : limited_alloc(n * size, 1); }
-void *opj_realloc(void *p, size_t size) { return limited_realloc(p, size); }
-void opj_free(void *p) { limited_free(p); }
-void *opj_aligned_malloc(size_t size) { return limited_alloc(size, 0); }
-void *opj_aligned_realloc(void *p, size_t size) { return limited_realloc(p, size); }
-void *opj_aligned_32_malloc(size_t size) { return limited_alloc(size, 0); }
-void *opj_aligned_32_realloc(void *p, size_t size) { return limited_realloc(p, size); }
-void opj_aligned_free(void *p) { limited_free(p); }
-
-typedef struct
-{
-	const unsigned char *data;
-	size_t size, at;
-} Memory;
-
-static OPJ_SIZE_T memory_read(void *buffer, OPJ_SIZE_T n, void *user)
-{
-	Memory *m = (Memory *)user;
-	if (m->at >= m->size)
-		return (OPJ_SIZE_T)-1;
-	if (n > m->size - m->at)
-		n = m->size - m->at;
-	memcpy(buffer, m->data + m->at, n);
-	m->at += n;
-	return n;
-}
-
-static OPJ_OFF_T memory_skip(OPJ_OFF_T n, void *user)
-{
-	Memory *m = (Memory *)user;
-	if (n < 0)
-		return -1;
-	if ((uint64_t)n > m->size - m->at)
-		n = (OPJ_OFF_T)(m->size - m->at);
-	m->at += (size_t)n;
-	return n ? n : -1;
-}
-
-static OPJ_BOOL memory_seek(OPJ_OFF_T n, void *user)
-{
-	Memory *m = (Memory *)user;
-	if (n < 0 || (uint64_t)n > m->size)
-		return OPJ_FALSE;
-	m->at = (size_t)n;
-	return OPJ_TRUE;
-}
-
 static int unpack_jpeg2000(Reader *r, const Field *f, uint64_t n, double **out)
 {
 	const unsigned char *d = f->data;
 	double ten = power_of_ten((int)f->dec);
 	uint64_t i, w, h, tw, th;
-	opj_dparameters_t params;
-	opj_codec_t *codec = NULL;
-	opj_stream_t *stream = NULL;
-	opj_image_t *image = NULL;
-	Memory m;
 	int err;
 
-	/* The size, before the library makes anything of it: one component of n
+	/* The size, before the decoder makes anything of it: one component of n
 	 * samples, in a reasonable number of tiles. SIZ always comes first. */
 	if (f->size < 45 || u32(d) != 0xFF4FFF51)
 		return damaged(r, "JPEG 2000 codestream");
@@ -461,43 +355,27 @@ static int unpack_jpeg2000(Reader *r, const Field *f, uint64_t n, double **out)
 	if (tw > 1024 || th > 1024 || tw * th > 1024)
 		return refuse(r, GRIB_ERR_UNSUPPORTED, "More than 1024 tiles in a JPEG 2000 picture");
 
-	/* counts the values twice: the pictures of the library are for nothing when
+	/* counts the values twice: the pictures of the decoder are for nothing when
 	 * they are damaged */
 	if (n > r->work)
 		return refuse(r, GRIB_ERR_BITSTREAM, "Too many damaged fields");
 	r->work -= n;
 
-	m.data = d;
-	m.size = (size_t)f->size;
-	m.at = 0;
-	j2k_left = ((size_t)32 << 20) + (size_t)n * 16;
-	opj_set_default_decoder_parameters(&params);
-	codec = opj_create_decompress(OPJ_CODEC_J2K);
-	stream = opj_stream_create(65536, OPJ_TRUE);
-	if (codec && stream)
+	/* Another decoder reads it: its samples are here already, or are asked for. */
+	if (r->nb_packed++ < r->packed->lost)
+		return damaged(r, "JPEG 2000 codestream");
+	if (!r->packed->samples)
 	{
-		opj_stream_set_user_data(stream, &m, NULL);
-		opj_stream_set_user_data_length(stream, m.size);
-		opj_stream_set_read_function(stream, memory_read);
-		opj_stream_set_skip_function(stream, memory_skip);
-		opj_stream_set_seek_function(stream, memory_seek);
-		if (opj_setup_decoder(codec, &params) && opj_read_header(stream, codec, &image)
-		    && image->numcomps == 1 && (uint64_t)image->comps[0].w * image->comps[0].h == n
-		    && opj_decode(codec, stream, image) && image->comps[0].data)
-			err = new_values(r, n, f->size, out);
-		else
-			err = damaged(r, "JPEG 2000 codestream");
+		r->packed->data = d;
+		r->packed->size = (size_t)f->size;
+		return GRIB_WAIT;
 	}
-	else
-		err = refuse(r, GRIB_ERR_MEMORY, "Not enough memory");
+	if (r->packed->count != n)
+		return damaged(r, "JPEG 2000 codestream");
+	err = new_values(r, n, f->size, out);
 	if (err == GRIB_OK)
 		for (i = 0; i < n; i++)
-			(*out)[i] = unscale(f, image->comps[0].data[i], ten);
-	opj_image_destroy(image);
-	if (stream)
-		opj_stream_destroy(stream);
-	if (codec)
-		opj_destroy_codec(codec);
+			(*out)[i] = unscale(f, r->packed->samples[i], ten);
 	return err;
 }
 
@@ -1219,7 +1097,7 @@ int grib_probe(const unsigned char *data, size_t size)
 	return size < 8 && !memcmp(data, "GRIB", size < 4 ? size : 4) ? -1 : 0;
 }
 
-int grib_open(const unsigned char *data, size_t size, GribImage **img,
+int grib_open(const unsigned char *data, size_t size, GribPacked *packed, GribImage **img,
               unsigned int *width, unsigned int *height, char refused[GRIB_TEXT])
 {
 	Reader r;
@@ -1233,11 +1111,15 @@ int grib_open(const unsigned char *data, size_t size, GribImage **img,
 	r.work = MAX_WORK;
 	r.sections = MAX_SECTIONS;
 	r.refused = refused;
+	r.packed = packed;
+	r.nb_packed = 0;
 	while ((at = find_message(data, size, at)) < size)
 	{
 		uint64_t length = 0;
 		err = data[at + 7] == 2 ? read_message2(&r, data + at, size - at, &length, &g)
 		                        : read_message1(&r, data + at, size - at, &length, &g);
+		if (err == GRIB_WAIT)
+			return err;
 		if (err == GRIB_OK)
 			break;
 		if (first == GRIB_OK)

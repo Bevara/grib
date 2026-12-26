@@ -50,10 +50,11 @@ between two of the 256 colours, which may get the next one.
 
 ## Libraries
 
-- [OpenJPEG](https://www.openjpeg.org/) 2.5.0, `lib/libopenjp2.a`, unmodified.
-  `grib_draw.c` replaces its allocator, to bound what a damaged file can ask for.
 - [libaec](https://gitlab.dkrz.de/k202009/libaec) 1.1.6, `lib/libaec.a`, unmodified.
-- zlib, through Emscripten's port, for PNG.
+- zlib, for PNG: the one of the player.
+
+Fields packed in JPEG 2000 are sent to the filter `openjpeg`, which is loaded for them only,
+and come back as 32-bit samples.
 
 ## Requirements
 
